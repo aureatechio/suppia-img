@@ -1,0 +1,1 @@
+Entenda o @prd.md  e me ajude a explorar mais esse assunto e saber tudo que preciso saber. 
