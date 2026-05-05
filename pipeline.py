@@ -1,14 +1,29 @@
+from functools import lru_cache
 from io import BytesIO
 from typing import Literal
 
 import httpx
 from PIL import Image
-from rembg import remove
+from rembg import new_session, remove
 
 from config import Config, load_config
 
 Orientation = Literal["H", "V"]
 Bbox = tuple[int, int, int, int]
+
+_ALPHA_FOREGROUND_THRESHOLD = 240
+_ALPHA_BACKGROUND_THRESHOLD = 10
+_ALPHA_ERODE_SIZE = 10
+_FOREGROUND_ALPHA_CUTOFF = 16
+_MIN_BBOX_SIDE = 8
+
+
+class SegmentationQualityError(Exception):
+    """Raised when background removal produced an unusable mask."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def download_image(url: str, *, timeout: float = 30.0) -> bytes:
@@ -20,17 +35,50 @@ def download_image(url: str, *, timeout: float = 30.0) -> bytes:
     return response.content
 
 
-def remove_background(image_bytes: bytes) -> Image.Image:
-    """Remove fundo via rembg (U²-Net). Primeira execução baixa ~90MB pra ~/.u2net/."""
-    out_bytes = remove(image_bytes)
+@lru_cache(maxsize=4)
+def _get_session(model_name: str):
+    """Cache rembg sessions per model — BiRefNet is ~885MB and must not reload per image."""
+    return new_session(model_name)
+
+
+def remove_background(image_bytes: bytes, cfg: Config) -> Image.Image:
+    session = _get_session(cfg.rembg_model)
+    if cfg.enable_alpha_matting:
+        out_bytes = remove(
+            image_bytes,
+            session=session,
+            alpha_matting=True,
+            alpha_matting_foreground_threshold=_ALPHA_FOREGROUND_THRESHOLD,
+            alpha_matting_background_threshold=_ALPHA_BACKGROUND_THRESHOLD,
+            alpha_matting_erode_size=_ALPHA_ERODE_SIZE,
+        )
+    else:
+        out_bytes = remove(image_bytes, session=session)
     return Image.open(BytesIO(out_bytes)).convert("RGBA")
+
+
+def validate_segmentation(
+    rgba: Image.Image, original_size: tuple[int, int], min_ratio: float
+) -> None:
+    alpha = rgba.split()[-1]
+    bbox = alpha.getbbox()
+    if bbox is None:
+        raise SegmentationQualityError("empty_after_bg_removal")
+    left, top, right, bottom = bbox
+    if (right - left) < _MIN_BBOX_SIDE or (bottom - top) < _MIN_BBOX_SIDE:
+        raise SegmentationQualityError("degenerate_bbox")
+    fg_pixels = sum(1 for px in alpha.getdata() if px > _FOREGROUND_ALPHA_CUTOFF)
+    orig_w, orig_h = original_size
+    ratio = fg_pixels / max(1, orig_w * orig_h)
+    if ratio < min_ratio:
+        raise SegmentationQualityError(f"foreground_ratio={ratio:.3f}")
 
 
 def compute_bbox(img: Image.Image) -> Bbox:
     alpha = img.split()[-1]
     bbox = alpha.getbbox()
     if bbox is None:
-        raise ValueError("empty image after bg removal")
+        raise SegmentationQualityError("empty_after_bg_removal")
     return bbox
 
 
@@ -63,7 +111,9 @@ def serialize_png(img: Image.Image) -> bytes:
 def process_image(url: str, cfg: Config | None = None) -> tuple[bytes, Orientation]:
     cfg = cfg or load_config()
     raw = download_image(url)
-    rgba = remove_background(raw)
+    original_size = Image.open(BytesIO(raw)).size
+    rgba = remove_background(raw, cfg)
+    validate_segmentation(rgba, original_size, cfg.min_foreground_ratio)
     bbox = compute_bbox(rgba)
     orientation = classify_orientation(bbox, cfg.orientation_tolerance)
     canvas = compose_canvas(rgba, bbox, cfg.canvas_size, cfg.canvas_padding)

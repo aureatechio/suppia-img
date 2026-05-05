@@ -31,6 +31,25 @@ def update_row(
         {
             "image_url_tratada": public_url,
             "image_orientation": orientation.lower(),
+            "image_needs_review": False,
+            "image_review_reason": None,
+        }
+    ).eq("id", product_id).execute()
+
+
+def mark_needs_review(
+    product_id: str, reason: str, client: Client | None = None
+) -> None:
+    """Flag a row whose image failed the segmentation sanity check.
+
+    Leaves image_url_tratada / image_orientation untouched (still NULL) so the row
+    is excluded from the next fetch_pending pass via the image_needs_review filter.
+    """
+    client = client or get_client()
+    client.table("catalog_products").update(
+        {
+            "image_needs_review": True,
+            "image_review_reason": (reason or "")[:240],
         }
     ).eq("id", product_id).execute()
 
@@ -57,7 +76,7 @@ def persist(
 if __name__ == "__main__":
     import sys
 
-    from pipeline import process_image
+    from pipeline import SegmentationQualityError, process_image
 
     if len(sys.argv) < 3:
         print(
@@ -70,6 +89,12 @@ if __name__ == "__main__":
     product_id = sys.argv[2]
     sku = sys.argv[3] if len(sys.argv) > 3 else None
 
-    png_bytes, orientation = process_image(image_url)
+    try:
+        png_bytes, orientation = process_image(image_url)
+    except SegmentationQualityError as exc:
+        mark_needs_review(product_id, str(exc))
+        print(f"flagged for review → product_id={product_id} reason={exc}")
+        sys.exit(0)
+
     public_url = persist(product_id, sku, orientation, png_bytes)
     print(f"uploaded → {public_url}  orientation={orientation}")
